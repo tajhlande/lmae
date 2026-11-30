@@ -36,3 +36,20 @@ description = "Satori screensaver reborn"
 parameters = [
   
 ]
+
+[apps.potd]
+main_file = "examples/potd.py"
+display_name = "Picture of the Day"
+entry_class = "PotdApp"
+description = "Daily picture of the day, panning across the panel"
+parameters = [
+  { name = "api_key", display_name = "API Key", type = "string", default = "DEMO_KEY" },
+  { name = "pan_speed", display_name = "Pan Speed (px/sec)", type = "integer", default = "6" },
+  { name = "max_dimension", display_name = "Max Image Dimension (px)", type = "integer", default = "512" },
+  { name = "jitter_min_deg", display_name = "Jitter Min (deg)", type = "integer", default = "10" },
+  { name = "jitter_max_deg", display_name = "Jitter Max (deg)", type = "integer", default = "15" },
+  { name = "min_bounce_angle", display_name = "Min Bounce Angle (deg)", type = "integer", default = "20" },
+  { name = "start_position", display_name = "Start Position", type = "string", default = "center" },
+  { name = "start_angle", display_name = "Start Angle (deg)", type = "integer", default = "30" },
+  { name = "title_hold", display_name = "Title Hold (sec)", type = "integer", default = "30" },
+]
