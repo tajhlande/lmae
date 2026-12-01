@@ -26,8 +26,6 @@ client (examples/nasa/apod_client.py):
   User-Agent decisions made on their behalf).
 """
 
-from __future__ import annotations
-
 import contextlib
 import html
 import json
@@ -246,21 +244,21 @@ class OverlayText(Text):
             # serves purely as the render gate: keep it in sync with the
             # line content.
             self.text = "\n".join(self._lines) or None
-            self._pre_render_text()
+            self._prerender_text()
             self.changes_since_last_render = True
 
     def set_text(self, text: str) -> None:
         # Keep the Text API (callers pass a title) but reinterpret it: the
         # overlay content is set via set_lines; plain set_text switches back
         # to the single-line behavior of the base class, so drop the
-        # multi-line state (otherwise _pre_render_text would keep drawing the
+        # multi-line state (otherwise the stale lines would keep drawing the
         # stale lines while self.text claims a single line).
         self._lines = []
         super().set_text(text)
 
-    def _pre_render_text(self) -> None:
+    def _prerender_text(self) -> None:
         if not self._lines:
-            super()._pre_render_text()  # single-line fallback (e.g. set_text)
+            super()._prerender_text()  # single-line fallback (e.g. set_text)
             return
         stroke = self.stroke_width
         line_sizes = []
@@ -1269,7 +1267,7 @@ class PotdApp(DisplayManagedApp):
 
 
     @classmethod
-    def get_app_instance(cls, **kwargs: Any) -> PotdApp:
+    def get_app_instance(cls, **kwargs: Any) -> "PotdApp":
         """
         Build the app from runner parameters / environment, per the app.toml
         parameter surface. Keyword arguments are forwarded by the web panel
