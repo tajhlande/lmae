@@ -29,11 +29,13 @@ client (examples/nasa/apod_client.py):
 from __future__ import annotations
 
 import contextlib
+import html
 import json
 import logging
 import math
 import os
 import random
+import re
 import sys
 import tempfile
 import threading
@@ -44,7 +46,7 @@ from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 from urllib.parse import urlparse
 
-from PIL import Image, ImageFont
+from PIL import Image, ImageDraw, ImageFont
 
 if __package__ in (None, ""):
     # Script-mode launch (python examples/potd.py): script mode puts this
@@ -168,6 +170,33 @@ STALE_IMAGE_MAX_POLLS = 3
 _OVERLAY_FADE_IN: float = 1.0
 _OVERLAY_FADE_OUT: float = 1.0
 DEFAULT_TITLE_HOLD: float = 30.0  # how long the title lingers (seconds)
+# Text overlay layout: 1px left pad so glyphs clear the panel's viewing
+# edge; 8px line step in the 5px TeenyTinyPixls font (7px glyph cell +
+# stroke bleed, measured 1px gap between lines).
+_OVERLAY_LEFT_PAD: int = 1
+_LINE_HEIGHT: int = 8
+# Vertical loop scroll: 4 seconds per panel-height of travel (the Weather
+# app's horizontal scroll convention is 6s per panel-width; the overlay
+# runs 1.5x faster so more full sweeps fit within `title_hold`).
+_SCROLL_SECONDS_PER_PANEL_HEIGHT: float = 4.0
+# Near-instant snap-back between scroll cycles (the framework's minimum
+# animation tick — see the snap-back comment in _show_title_overlay).
+_SNAP_BACK_DURATION: float = 0.001
+
+# Matches an HTML/XML tag, e.g. <a href="..."> or </a>. The APOD feed
+# marks credits up as HTML anchor tags; the overlay keeps only their text.
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain_text(text: str | None) -> str:
+    """Strip HTML tags from *text*, keeping tag content, and decode entities.
+
+    The APOD API returns credits like '<a href="...">Zubuyer Kaolin</a>';
+    the panel font has no markup support, so only the visible text remains.
+    """
+    if not text:
+        return ""
+    return html.unescape(_HTML_TAG_RE.sub("", text))
 
 # The nine start positions as (x_fraction, y_fraction) of the pan travel
 # range — resolved once the working copy size is known.
@@ -189,6 +218,97 @@ _FONT_PATH = os.path.join(
     "teeny-tiny-pixls-font",
     "TeenyTinyPixls-o2zo.ttf",
 )
+
+
+class OverlayText(Text):
+    """Multi-line Text with fixed line spacing for the picture-info overlay.
+
+    The framework Text draws "\\n" using PIL's newline handling, whose line
+    step (ascent+descent ≈ 11px for this font) both merges adjacent glyph
+    cells and wastes panel height. This subclass prerenders each line at a
+    fixed `_LINE_HEIGHT` step into the same single RGBA image Text renders,
+    so the framework's Text.render path (one alpha_composite of one image,
+    moved by position) works unchanged — including StraightMove scrolling
+    and HueFade on color.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._lines: list[str] = []
+
+    def set_lines(self, lines: list[str]) -> None:
+        """Set the overlay content as a list of lines ("" = blank spacer)."""
+        if lines != self._lines:
+            self._lines = list(lines)
+            # The base class's render() only composites when self.text is
+            # truthy (lmae/actor.py Text.render gates on `self.text and
+            # self.rendered_text`). Our prerender ignores self.text, so it
+            # serves purely as the render gate: keep it in sync with the
+            # line content.
+            self.text = "\n".join(self._lines) or None
+            self._pre_render_text()
+            self.changes_since_last_render = True
+
+    def set_text(self, text: str) -> None:
+        # Keep the Text API (callers pass a title) but reinterpret it: the
+        # overlay content is set via set_lines; plain set_text switches back
+        # to the single-line behavior of the base class, so drop the
+        # multi-line state (otherwise _pre_render_text would keep drawing the
+        # stale lines while self.text claims a single line).
+        self._lines = []
+        super().set_text(text)
+
+    def _pre_render_text(self) -> None:
+        if not self._lines:
+            super()._pre_render_text()  # single-line fallback (e.g. set_text)
+            return
+        stroke = self.stroke_width
+        line_sizes = []
+        for line in self._lines:
+            if line:
+                line_sizes.append(self._line_size(line))
+            else:
+                line_sizes.append((0, _LINE_HEIGHT))
+        width = max((w for w, _ in line_sizes), default=1) + 2 * stroke
+        height = sum(h for _, h in line_sizes) + 2 * stroke
+        self.size = (width, height)
+        # Reuse the base class's rendered-image buffer policy (grow-only,
+        # cleared per draw) with our computed size.
+        if (
+            not self.rendered_text
+            or self.size[0] > self.rendered_text.width
+            or self.size[1] > self.rendered_text.height
+        ):
+            self.rendered_text = Image.new("RGBA", self.size, (0, 0, 0, 0))
+        else:
+            draw = ImageDraw.Draw(self.rendered_text)
+            draw.rectangle(
+                (0, 0, self.rendered_text.width, self.rendered_text.height),
+                fill=(0, 0, 0, 0),
+            )
+        draw = ImageDraw.Draw(self.rendered_text)
+        y = stroke
+        for line, (_, line_height) in zip(self._lines, line_sizes, strict=False):
+            if line:
+                draw.text(
+                    (stroke, y),
+                    line,
+                    fill=self.color,
+                    font=self.font,
+                    stroke_width=stroke,
+                    stroke_fill=self.stroke_color,
+                )
+            y += line_height
+
+    def _line_size(self, line: str) -> tuple[int, int]:
+        """Measure one line: (width, _LINE_HEIGHT) in prerender pixels."""
+        measure = ImageDraw.Draw(
+            self.prerender_size_image
+            if self.prerender_size_image is not None
+            else Image.new("RGBA", (1, 1))
+        )
+        bbox = measure.textbbox((0, 0), line, font=self.font, stroke_width=self.stroke_width)
+        return (int(bbox[2] - bbox[0]), _LINE_HEIGHT)
 
 
 class PotdApp(DisplayManagedApp):
@@ -285,7 +405,7 @@ class PotdApp(DisplayManagedApp):
             stroke_color=(255, 0, 0, 255),
             stroke_width=1,
         )
-        self._title_label = Text(
+        self._title_label = OverlayText(
             font=self._font,
             name="Potd-title-overlay",
             text="",
@@ -718,30 +838,82 @@ class PotdApp(DisplayManagedApp):
         self._show_title_overlay(self._record.title)
 
     # ------------------------------------------------------------------ #
-    # Title overlay (Satori pattern; ping-pong for over-wide titles)      #
+    # Text overlay (wrapped multi-line info; vertical loop scroll)        #
     # ------------------------------------------------------------------ #
 
+    def _overlay_lines(self, record: PictureOfTheDay) -> list[str]:
+        """Build the wrapped line list for the text overlay.
+
+        Content is title then credit (copyright/attribution). HTML tags in
+        source strings (the APOD feed marks credits up as <a href=...>) are
+        stripped, keeping only their text content, and entities are
+        decoded. Each field is wrapped word-by-word to the usable width
+        (panel width minus the 1px left pad that keeps glyphs clear of the
+        panel's viewing edge). Empty fields are skipped; if everything is
+        empty there are no lines.
+        """
+        stage = self._stage
+        if stage is None:
+            return []
+        usable_width = max(1, stage.size[0] - _OVERLAY_LEFT_PAD)
+        lines: list[str] = []
+        for text in (record.title, record.credit):
+            for paragraph in _plain_text(text).splitlines() or [""]:
+                words = paragraph.split()
+                if not words:
+                    if paragraph == "" and lines:
+                        lines.append("")  # preserve explicit blank separators
+                    continue
+                current = ""
+                for word in words:
+                    candidate = f"{current} {word}" if current else word
+                    if self._text_width(candidate) <= usable_width or not current:
+                        current = candidate
+                    else:
+                        lines.append(current)
+                        current = word
+                if current:
+                    lines.append(current)
+        return lines
+
+    def _text_width(self, text: str) -> int:
+        """Measure a string's rendered width in the overlay font (pixels)."""
+        return int(self._font.getlength(text)) + 2 * self._title_label.stroke_width
+
     def _show_title_overlay(self, title: str | None = None) -> None:
-        """Play the fade-in/hold/fade-out title overlay (Satori pattern).
+        """Present the picture's text info over the image (Satori pattern).
 
         Shown on every image swap-in AND on every run start — fresh or
         resumed — so the current picture is always identified when the app
-        (re)appears. Over-wide titles ping-pong (left, pause, right) at a
-        fixed scroll speed (6s per stage width, the Weather app convention)
-        for as long as the hold lasts. Hold length is the `title_hold`
-        parameter (default 30s).
+        (re)appears. Content is the wrapped title + credit lines
+        (_overlay_lines). Lines wider than the panel cannot happen
+        (wrapping guarantees fit); lines taller than the panel scroll
+        upward in a credit-style loop: up, pause at the end, snap back,
+        repeat until `title_hold` elapses, then fade out. The label is one
+        prerendered multi-line image; scrolling moves its position only,
+        so the loop reuses a single StraightMove plan built at overlay
+        time (no per-frame allocation).
         """
         stage = self._stage
         label = self._title_label
         if stage is None:
             return
         stage.clear_animations_for(label)
-        if title is not None:
-            label.set_text(title)
+        record = self._record
+        if record is None:
+            return
+        # Rebuild the label content as wrapped multi-line text: title lines
+        # then credit lines (blank line between blocks), prerendered once.
+        lines = self._overlay_lines(record)
+        label.set_lines(lines)
         label.set_color((224, 224, 224, 0))
         label.set_stroke_color((0, 0, 0, 0))
-        text_width, text_height = label.size
-        y = stage.size[1] - text_height  # bottom-aligned
+        _, text_height = label.size
+        # Left pad keeps glyphs off the panel's physical viewing edge. The
+        # scroll STARTS with the block's top edge below the panel bottom
+        # (one line-height of clearance), sweeps everything up and off the
+        # top, then snaps back here for the next cycle.
+        label.set_position((_OVERLAY_LEFT_PAD, stage.size[1]))
         text_alpha = math.floor(255 * 0.8)
         stroke_alpha = math.floor(255 * 0.8 * 0.8)
         fade_in = Parallel(
@@ -788,44 +960,56 @@ class PotdApp(DisplayManagedApp):
                 ),
             ],
         )
-        # Sequence = show, fade-in, hold…, fade-out, hide.
+        # Sequence = show, fade-in, scroll plan…, fade-out, hide. The scroll
+        # plan is a flat list of non-repeating legs (a repeat=True child
+        # would never finish and block the fade-out — see the ping-pong
+        # lesson in the history): vertical loop cycles while they fit in
+        # the hold budget, then a padding Still.
         sequence_children: list[Animation] = [
             Show(actor=label, name="Potd-overlay-show"),
             fade_in,
         ]
-        if text_width > stage.size[0]:
-            # Ping-pong: pause, scroll left, pause, scroll right (Weather
-            # app pattern) — the title reads fully in both directions.
-            # Scroll speed matches the Weather app convention: 6 seconds per
-            # stage width of travel, INDEPENDENT of title_hold.
-            scroll_distance = text_width - stage.size[0]
-            pause = 1.0
-            scroll_time = max(0.1, 6.0 * scroll_distance / stage.size[0])
-            label.set_position((0, y))
-            # Build a NON-repeating hold plan that starts scrolling right
-            # after the fade-in and lasts ≈ title_hold: add ping-pong legs
-            # while they fit, then pad the remainder with a Still. (A
-            # repeat=True sub-sequence never finishes, so the outer sequence
-            # would never reach the fade-out; a hold-cap placed before the
-            # ping-pong delays the first scroll by the whole hold.)
+        # How far the text travels per loop: from its start (block top edge
+        # one line-height BELOW the panel bottom) all the way off the top
+        # — the block's bottom edge ends one line-height ABOVE the panel
+        # top, so every line fully crosses the screen with clearance at
+        # both ends. (start y is stage_h; end y is -text_height -
+        # _LINE_HEIGHT.) Only scroll when the block is taller than the
+        # panel; a fitting block holds static.
+        travel = stage.size[1] + _LINE_HEIGHT + text_height if text_height > stage.size[1] else 0
+        if travel > 0:
+            # Vertical loop at the Weather scroll convention: 6 seconds per
+            # panel-height of travel, INDEPENDENT of title_hold. Each cycle
+            # is scroll-up then snap back; cycles repeat while they fit in
+            # the hold budget, then the remainder is padded with a hold.
+            scroll_time = max(
+                0.1, _SCROLL_SECONDS_PER_PANEL_HEIGHT * travel / stage.size[1]
+            )
+            cycle_time = scroll_time + _SNAP_BACK_DURATION
             hold_budget = self.title_hold - _OVERLAY_FADE_OUT
-            leg_number = 0
-            while hold_budget >= pause + scroll_time:
-                hold_budget -= pause + scroll_time
-                leg_number += 1
-                direction = -1.0 if leg_number % 2 == 1 else 1.0
+            cycle_number = 0
+            while hold_budget >= cycle_time:
+                hold_budget -= cycle_time
+                cycle_number += 1
                 sequence_children.extend(
                     [
-                        Still(
-                            actor=label,
-                            name=f"Potd-overlay-pause-{leg_number}",
-                            duration=pause,
-                        ),
                         StraightMove(
                             actor=label,
-                            name=f"Potd-overlay-scroll-{leg_number}",
-                            distance=(round(scroll_distance * direction), 0),
+                            name=f"Potd-overlay-scroll-up-{cycle_number}",
+                            distance=(0, -travel),
                             duration=scroll_time,
+                            easing=Easing.LINEAR,
+                        ),
+                        # Snap back to the start: near-instant jump matching
+                        # credit-roll behavior. (A zero-duration StraightMove
+                        # moves nothing — duration_fraction is forced to 0.0
+                        # when duration == 0 — so use the framework's minimum
+                        # 1ms tick instead.)
+                        StraightMove(
+                            actor=label,
+                            name=f"Potd-overlay-snap-back-{cycle_number}",
+                            distance=(0, travel),
+                            duration=_SNAP_BACK_DURATION,
                             easing=Easing.LINEAR,
                         ),
                     ]
@@ -835,7 +1019,7 @@ class PotdApp(DisplayManagedApp):
                     Still(actor=label, name="Potd-overlay-hold", duration=hold_budget)
                 )
         else:
-            label.set_position(((stage.size[0] - text_width) // 2, y))
+            # Everything fits: static hold for the full window.
             sequence_children.append(
                 Still(actor=label, name="Potd-overlay-hold", duration=self.title_hold)
             )

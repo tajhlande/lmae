@@ -20,9 +20,10 @@ from examples.potd import (
     START_POSITIONS,
     PictureOfTheDay,
     PotdApp,
+    _plain_text,
     image_extension_for,
 )
-from lmae.animation import Sequence, Still
+from lmae.animation import Sequence
 from tests.testing_matrix import TestingRGBMatrix, TestingRGBMatrixOptions
 
 logger = logging.getLogger(__name__)
@@ -32,13 +33,14 @@ def make_record(
     date: str = "2026-11-28",
     url: str = "https://example.com/pic.jpg",
     title: str = "Test Picture",
+    credit: str = "Test",
 ) -> PictureOfTheDay:
     return PictureOfTheDay(
         date=date,
         title=title,
         image_url=url,
         media_type="image",
-        credit="Test",
+        credit=credit,
     )
 
 
@@ -92,8 +94,10 @@ def frame(app: PotdApp, clock: FakeClock, delta: float = 0.5) -> None:
     both are perf_counter.
     """
     clock.advance(delta)
+    stage = app._stage
+    assert stage is not None  # every caller prepares() first
     with patch.object(time, "perf_counter", new=lambda: clock.now):
-        app._stage.update_actors()
+        stage.update_actors()
         app.update_view(0.0)  # framework's elapsed_time arg is ignored for motion
 
 
@@ -155,6 +159,34 @@ def test_image_extension_guessing():
     assert image_extension_for(png) == ".png"
     bare = make_record(url="https://example.com/pic")
     assert image_extension_for(bare) == ".jpg"
+
+
+def test_plain_text_strips_html_and_decodes_entities():
+    """Overlay text keeps tag content only (APOD credits are HTML anchors)."""
+    assert (
+        _plain_text('<a href="https://eso.org">FORS Team</a>, <b>ESO</b>')
+        == "FORS Team, ESO"
+    )
+    assert _plain_text("Ampersand &amp; friends &lt;3") == "Ampersand & friends <3"
+    assert _plain_text(None) == ""
+    assert _plain_text("") == ""
+    assert _plain_text("no markup") == "no markup"
+
+
+def test_overlay_wraps_long_words_and_strips_html(tmp_path):
+    """Overlay lines wrap within the panel and carry no HTML markup."""
+    record = make_record(
+        title="Supermoon Before Star Cluster",
+        credit='<a href="https://www.instagram.com/the.z.axis">Zubuyer Kaolin</a>',
+    )
+    app = make_app(tmp_path, record=record)
+    make_test_cache(app, record, (512, 512))
+    app.prepare()
+    lines = app._overlay_lines(record)
+    stage_width = app._stage.size[0]
+    assert all(len(line) <= stage_width for line in lines)
+    assert lines == ["Supermoon", "Before Star", "Cluster", "Zubuyer Kaolin"]
+    assert not any("<" in line or "&" in line for line in lines)
 
 
 def test_nasa_apod_source_implements_protocol():
@@ -359,7 +391,8 @@ def test_title_hold_is_configurable(tmp_path):
     make_test_cache(app, record, (200, 200))
     app.prepare()
     seq = app._stage.get_animations_for(app._title_label)[0]
-    # Static title: sequence = show, fade-in, hold(=title_hold), fade-out, hide.
+    # Short text (fits the panel): sequence = show, fade-in, hold(=title_hold),
+    # fade-out, hide — no scroll legs.
     assert [a.name for a in seq.animations] == [
         "Potd-overlay-show",
         "Potd-overlay-fade-in",
@@ -369,15 +402,19 @@ def test_title_hold_is_configurable(tmp_path):
     ]
     assert seq.animations[2].duration == 7.0
 
-    # Wide title: the hold is a flat ping-pong plan (no repeating sub-sequence,
-    # no hold-cap delay) that starts scrolling right after the fade-in and
-    # lasts ≈ title_hold - fade_out. Scroll legs use the Weather app scroll
-    # speed (6s per stage width) — independent of title_hold. (A 111px leg at
-    # that speed takes 10.4s, so a short hold would fit no legs and fall back
-    # to static — the default 30s hold fits two legs plus padding.)
-    wide_record = make_record(title="A Strikingly Long Title For Scrolling Tests")
-    app2 = make_app(tmp_path, clock=clock, title_hold=30.0, record=wide_record)
-    make_test_cache(app2, wide_record, (400, 400))  # title wider than stage
+    # Taller text (title + credit wrap past the panel height): the hold is a
+    # flat non-repeating vertical loop plan (no repeating sub-sequence, no
+    # hold-cap delay) that starts scrolling right after the fade-in and
+    # lasts ≈ title_hold - fade_out. Scroll legs use the Weather scroll
+    # convention (6s per panel-height of travel) — independent of
+    # title_hold. Each cycle is scroll-up then instant snap back — no
+    # pauses at either end.
+    tall_record = make_record(
+        title="Barnard 68: Dark Molecular Cloud",
+        credit='<a href="https://www.eso.org/">ESO</a> / <a href="https://noirlab.edu">NOIRLab</a>',
+    )
+    app2 = make_app(tmp_path, clock=clock, title_hold=30.0, record=tall_record)
+    make_test_cache(app2, tall_record, (400, 400))
     app2.prepare()
     seq2 = app2._stage.get_animations_for(app2._title_label)[0]
     names = [a.name for a in seq2.animations]
@@ -385,26 +422,40 @@ def test_title_hold_is_configurable(tmp_path):
     assert names[-2] == "Potd-overlay-fade-out" and names[-1] == "Potd-overlay-hide"
     assert not any("hold-cap" in n for n in names)
     assert all(not isinstance(a, Sequence) for a in seq2.animations)
-    scrolls = [a for a in seq2.animations if "scroll" in a.name]
+    scrolls = [a for a in seq2.animations if "scroll-up" in a.name]
     assert len(scrolls) >= 2
-    # Alternating direction, Weather scroll speed, scrolling starts immediately.
-    assert scrolls[0].distance[0] < 0 < scrolls[1].distance[0]
-    scroll_distance = abs(scrolls[0].distance[0])
-    expected = 6.0 * scroll_distance / app2._stage.size[0]
+    # Every scroll leg moves up by the same distance at the same (Weather
+    # convention) speed; snap-backs are the instant inverse.
+    travel = -scrolls[0].distance[1]
+    assert travel > 0
+    label = app2._title_label
+    # travel = stage_h + text_height (the block ends one line-height above
+    # the panel top; scroll only when the block is taller than the panel).
+    assert travel == app2._stage.size[1] + 8 + label.size[1]
+    expected = 4.0 * travel / app2._stage.size[1]
     assert all(move.duration == pytest.approx(expected) for move in scrolls)
+    snaps = [a for a in seq2.animations if "snap-back" in a.name]
+    assert len(snaps) == len(scrolls)
+    assert all(snap.duration == 0.001 and snap.distance == (0, travel) for snap in snaps)
+    assert not any("pause" in n for n in names)
+    # Content: title wrapped, blank spacer omitted, credit wrapped after it.
+    assert label._lines[0] == "Barnard 68:"
+    assert label._lines[-1] == "ESO / NOIRLab"  # HTML stripped, text kept
     # Total hold ≈ title_hold (padded by a trailing Still when the last
-    # ping-pong leg doesn't fit exactly).
-    holds = [a for a in seq2.animations if isinstance(a, Still) and "pause" not in a.name]
+    # cycle doesn't fit exactly).
     hold_total = sum(a.duration for a in seq2.animations[2:-2])
     assert hold_total == pytest.approx(30.0 - 1.0, abs=expected + 2.0)
-    assert holds  # there IS a padding/hold Still somewhere in the plan
     assert app2._record is not None and app2._record.date == make_record().date
 
     # Scrolling actually starts during the hold (no cap delay): after
-    # fade-in + the first pause, the label is already scrolling left.
-    for _ in range(12):
+    # fade-in, the label has already begun moving up.
+    y0 = app2._title_label.position[1]
+    for _ in range(8):
         frame(app2, clock, 0.5)
-    assert app2._title_label.position[0] < 0
+    assert app2._title_label.position[1] < y0
+
+    # The text clears the panel's viewing edge: 1px left pad.
+    assert app2._title_label.position[0] == 1
 
 
 def test_new_image_resets_pan_to_start(tmp_path):
